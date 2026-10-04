@@ -209,6 +209,17 @@ def build_agent_session(settings: SessionSettings) -> SessionArtifacts:
         "temperature": settings.temperature,
         "api_key": settings.gemini_api_key,
     }
+    model_class = google.realtime.RealtimeModel
+    if settings.model == "gemini-3.8-live-extended-thinking":
+        from google.genai import types
+        from .gemini_live import realtime_model_class
+
+        model_class = realtime_model_class()
+
+        llm_kwargs["thinking_config"] = types.ThinkingConfig(
+            thinking_level="medium"
+        )
+        llm_kwargs["tool_behavior"] = types.Behavior.NON_BLOCKING
     if gemini_tools:
         llm_kwargs["_gemini_tools"] = gemini_tools
         _GEMINI_LOGGER.info("Google Search tool enabled for Gemini Realtime session.")
@@ -218,7 +229,7 @@ def build_agent_session(settings: SessionSettings) -> SessionArtifacts:
     endpoint_delay = float(os.getenv("VOICE_AGENT_MIN_ENDPOINTING_DELAY", "0.3"))
 
     session = AgentSession(
-        llm=google.realtime.RealtimeModel(
+        llm=model_class(
             **llm_kwargs,
         ),
         user_away_timeout=None,

@@ -7,9 +7,9 @@ import re
 from pathlib import Path
 from typing import Any, Iterable, List
 
+from .http import fetch_bytes
 from html import unescape
 from urllib import error as urllib_error
-from urllib import request as urllib_request
 
 
 _DEFAULT_CATALOG_PATH = Path(__file__).resolve().parent.parent / "data" / "rss_feeds.json"
@@ -164,22 +164,13 @@ async def fetch_rss_news(_: Any, feed_url: str = "", limit: int | str = 3) -> st
 
     loop = asyncio.get_running_loop()
 
-    def _download_feed() -> bytes:
-        headers = {
-            "User-Agent": os.getenv(
-                "VOICE_AGENT_RSS_USER_AGENT",
-                "VoiceAgentRSS/1.0 (+https://livekit.io)",
-            ),
-            "Accept": "application/rss+xml, application/xml;q=0.9, */*;q=0.8",
-        }
-        req = urllib_request.Request(target_url, headers=headers)
-        with urllib_request.urlopen(req, timeout=15) as response:
-            return response.read()
-
     try:
-        feed_bytes = await loop.run_in_executor(None, _download_feed)
-    except (urllib_error.URLError, urllib_error.HTTPError, TimeoutError) as exc:
-        return f"Не вдалося завантажити RSS ({exc})."
+        feed_bytes = await fetch_bytes(target_url, headers={
+            "User-Agent": os.getenv("VOICE_AGENT_RSS_USER_AGENT", "VoiceAgentRSS/1.0 (+https://livekit.io)"),
+            "Accept": "application/rss+xml, application/xml;q=0.9, */*;q=0.8",
+        }, timeout=15)
+    except (urllib_error.URLError, TimeoutError) as exc:
+        return "Не вдалося завантажити RSS. Спробуй іншу стрічку або повтори запит."
 
     parsed = await loop.run_in_executor(
         None,

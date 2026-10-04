@@ -1,10 +1,9 @@
-import asyncio
 import json
 import os
 from typing import Any
+from .http import fetch_json
 from urllib import error as urllib_error
 from urllib import parse as urllib_parse
-from urllib import request as urllib_request
 
 
 async def google_search_api(_: Any, query: str, limit: int | str = 5) -> str:
@@ -45,29 +44,12 @@ async def google_search_api(_: Any, query: str, limit: int | str = 5) -> str:
     encoded = urllib_parse.urlencode({k: v for k, v in params.items() if v})
     url = f"https://www.googleapis.com/customsearch/v1?{encoded}"
 
-    loop = asyncio.get_running_loop()
-
-    def _fetch() -> dict[str, Any]:
-        req = urllib_request.Request(
-            url,
-            headers={
-                "Accept": "application/json",
-                "User-Agent": os.getenv(
-                    "VOICE_AGENT_BROWSER_USER_AGENT",
-                    "Mozilla/5.0 (Macintosh; Intel Mac OS X 13_4_1) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/16.5 Safari/605.1.15",
-                ),
-            },
-        )
-        with urllib_request.urlopen(req, timeout=15) as response:
-            return json.load(response)
-
     try:
-        payload = await loop.run_in_executor(None, _fetch)
+        payload = await fetch_json(url, headers={"Accept": "application/json", "User-Agent": "VoiceAgentSearch/1.0"}, timeout=15)
     except urllib_error.HTTPError as exc:
-        body = exc.read().decode("utf-8", errors="ignore") if hasattr(exc, "read") else ""
-        return f"Google Search API HTTP {exc.code}: {body or exc}"
-    except (urllib_error.URLError, TimeoutError) as exc:
-        return f"Google Search API недоступний ({exc})."
+        return f"Google Search API повернув помилку {exc.code}. Спробуй повторити запит пізніше."
+    except (urllib_error.URLError, TimeoutError):
+        return "Google Search API зараз недоступний. Спробуй інше джерело."
 
     error_info = payload.get("error")
     if error_info:
@@ -77,21 +59,19 @@ async def google_search_api(_: Any, query: str, limit: int | str = 5) -> str:
     if not items:
         return "За цим запитом результатів немає."
 
-    lines: list[str] = []
-    for idx, item in enumerate(items, 1):
-        title = (item.get("title") or "Без назви").strip()
-        snippet = (item.get("snippet") or item.get("htmlSnippet") or "").strip()
-        link = item.get("link") or item.get("formattedUrl") or ""
-
-        entry = [f"{idx}. {title}"]
-        if link:
-            entry.append(link)
-        if snippet:
-            entry.append(snippet.replace("\n", " ").strip())
-
-        lines.append(" — ".join(part for part in entry if part))
-
-    return "\n".join(lines)
+    results = []
+    for item in items[:limit_value]:
+        results.append({
+            "title": str(item.get("title") or "Без назви")[:300],
+            "url": item.get("link") or item.get("formattedUrl") or "",
+            "snippet": str(item.get("snippet") or "").replace("\n", " ")[:1200],
+        })
+    return json.dumps({
+        "query": query_value,
+        "source": "Google Search",
+        "results": results,
+        "instruction": "Дані пошуку отримано успішно. Використовуй знайдені назви та факти; для читання сторінки передай url у browse_web_page. У голосовій відповіді назви сайт, не зачитуй довге посилання по символах.",
+    }, ensure_ascii=False)
 
 
 def _extract_optional_param(env_name: str, param: str) -> dict[str, str]:

@@ -11,5 +11,6 @@ __all__ = [
     "rss",
     "radio",
     "time_tools",
+    "weather",
     "video",
 ]

@@ -4,8 +4,10 @@ import logging
 import os
 import random
 import re
-from typing import Any, Optional, Sequence
-from urllib.parse import urlparse, quote
+import time
+from concurrent.futures import ThreadPoolExecutor
+from typing import Any, Optional
+from urllib.parse import urlparse
 from urllib import request as urllib_request
 from urllib import error as urllib_error
 
@@ -16,24 +18,9 @@ _BROWSER_LOGGER = logging.getLogger("voice-agent.browser")
 
 # Jina Reader configuration
 _JINA_BASE_URL = "https://r.jina.ai/"
-_JINA_TIMEOUT = 45  # Increased for e-commerce sites with dynamic content
-
-_DEFAULT_USER_AGENTS: Sequence[str] = (
-    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15; rv:117.0) Gecko/20100101 Firefox/117.0",
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.6422.78 Safari/537.36",
-    "Mozilla/5.0 (Macintosh; Intel Mac OS X 13_4_1) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/16.5 Safari/605.1.15",
-    "Mozilla/5.0 (Windows NT 6.1; WOW64; rv:60.0) Gecko/20100101 Firefox/60.0",
-    "Mozilla/5.0 (X11; Ubuntu; Linux x86_64; rv:109.0) Gecko/20100101 Firefox/117.0",
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/123.0.6312.86 Safari/537.36",
-)
-_DEFAULT_VIEWPORTS: Sequence[tuple[int, int]] = (
-    (1920, 1080),
-    (1680, 1050),
-    (1600, 900),
-    (1536, 864),
-    (1440, 900),
-    (1366, 768),
-)
+_JINA_TIMEOUT = 12
+_JINA_EXECUTOR = ThreadPoolExecutor(max_workers=1, thread_name_prefix="voice-reader")
+_BROWSE_LOCK = asyncio.Lock()
 
 
 async def browse_web_page(
@@ -42,10 +29,38 @@ async def browse_web_page(
     wait: Any = "",
     max_chars: int | str = 0,
 ) -> str:
+    """Bound both simultaneous fetches and the total time spent on one page."""
+    queue_timeout = _resolve_int(
+        os.getenv("VOICE_AGENT_BROWSER_QUEUE_TIMEOUT_SECONDS"), 20, 1, 60
+    )
+    total_timeout = _resolve_int(
+        os.getenv("VOICE_AGENT_BROWSER_TOTAL_TIMEOUT_SECONDS"), 35, 5, 90
+    )
+    try:
+        await asyncio.wait_for(_BROWSE_LOCK.acquire(), timeout=queue_timeout)
+    except asyncio.TimeoutError:
+        _BROWSER_LOGGER.warning("Browser fetch queue timeout for %s", url)
+        return "Браузер ще читає попередню сторінку. Спробуйте трохи пізніше."
+    started = time.monotonic()
+    try:
+        return await asyncio.wait_for(
+            _browse_web_page_once(_, url, wait, max_chars), timeout=total_timeout
+        )
+    except asyncio.TimeoutError:
+        _BROWSER_LOGGER.warning("Total page fetch timeout for %s", url)
+        return "Сторінка не відповіла вчасно. Спробуйте іншу адресу або повторіть пізніше."
+    finally:
+        _BROWSE_LOCK.release()
+        _BROWSER_LOGGER.info("Page fetch completed in %.2fs: %s", time.monotonic() - started, url)
+
+
+async def _browse_web_page_once(
+    _: Any, url: str, wait: Any, max_chars: int | str
+) -> str:
     """
     Fetch textual content from a web page.
     
-    Uses Jina Reader API as primary method (fast, handles anti-bot protection).
+    Uses Jina Reader as the primary method to avoid launching Chromium.
     Falls back to Playwright if Jina fails or is disabled.
     
     Returns Markdown content with links preserved for navigation.
@@ -66,7 +81,7 @@ async def browse_web_page(
         url_value = f"https://{url_value}"
 
     parsed = urlparse(url_value)
-    if not parsed.netloc:
+    if parsed.scheme not in {"http", "https"} or not parsed.netloc:
         _BROWSER_LOGGER.warning("Invalid URL: %s", url_value)
         return "URL виглядає некоректним. Перевірте адресу і спробуйте ще раз."
     final_url = parsed.geturl()
@@ -96,7 +111,6 @@ async def browse_web_page(
         result = await _fetch_via_jina(final_url, max_chars_val)
         if result:
             _BROWSER_LOGGER.info("Jina Reader SUCCESS - got %d chars", len(result))
-            _BROWSER_LOGGER.info("Content preview (first 500 chars): %s", result[:500])
             return result
         _BROWSER_LOGGER.warning("Jina Reader returned no content")
 
@@ -110,7 +124,6 @@ async def browse_web_page(
         result = await _fetch_via_playwright(final_url, wait, max_chars_val)
         if result:
             _BROWSER_LOGGER.info("Playwright SUCCESS - got %d chars", len(result))
-            _BROWSER_LOGGER.info("Content preview (first 500 chars): %s", result[:500])
             return result
         _BROWSER_LOGGER.warning("Playwright returned no content")
 
@@ -119,92 +132,106 @@ async def browse_web_page(
 
 
 async def _fetch_via_jina(url: str, max_chars: int) -> Optional[str]:
-    """Fetch page content using Jina Reader API with retry logic."""
-    
-    _BROWSER_LOGGER.info("[JINA] Starting fetch for: %s", url)
-    
+    """Use an ordinary API client, with bounded reads, retries and one thread."""
     jina_api_key = os.getenv("JINA_API_KEY", "").strip()
-    timeout_raw = os.getenv("VOICE_AGENT_JINA_TIMEOUT", str(_JINA_TIMEOUT)).strip()
-    max_retries = int(os.getenv("VOICE_AGENT_JINA_RETRIES", "3"))
-    
-    try:
-        timeout = max(5.0, min(float(timeout_raw), 120.0))
-    except ValueError:
-        timeout = _JINA_TIMEOUT
-    
-    _BROWSER_LOGGER.info("[JINA] Timeout: %s sec, Max retries: %d, API key: %s", 
-                         timeout, max_retries, "SET" if jina_api_key else "NOT SET")
-
-    # Build Jina URL
-    jina_url = f"{_JINA_BASE_URL}{url}"
-    _BROWSER_LOGGER.info("[JINA] Full Jina URL: %s", jina_url)
-    
+    timeout = _resolve_int(os.getenv("VOICE_AGENT_JINA_TIMEOUT"), _JINA_TIMEOUT, 3, 20)
+    attempts = _resolve_int(os.getenv("VOICE_AGENT_JINA_RETRIES"), 2, 1, 3)
+    budget = _resolve_int(os.getenv("VOICE_AGENT_JINA_TOTAL_SECONDS"), 15, 3, 25)
+    deadline = time.monotonic() + budget
+    # Do not present the Reader API request as an unrelated desktop browser.
     headers = {
         "Accept": "text/markdown",
-        "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+        "x-with-links-summary": "true",
+        "x-retain-images": "none",
+        "x-retain-media": "none",
+        "x-remove-selector": "nav, header, footer, aside, .ads, .advertisement",
     }
-    
-    # Add API key if available (increases rate limits)
     if jina_api_key:
         headers["Authorization"] = f"Bearer {jina_api_key}"
-    
-    # Request links summary (free tier feature)
-    headers["x-with-links-summary"] = "true"
-    
     loop = asyncio.get_running_loop()
 
-    def _fetch() -> str:
-        req = urllib_request.Request(jina_url, headers=headers)
-        with urllib_request.urlopen(req, timeout=timeout) as response:
-            return response.read().decode("utf-8", errors="replace")
+    def _fetch(request_timeout: float) -> str:
+        req = urllib_request.Request(f"{_JINA_BASE_URL}{url}", headers=headers)
+        with urllib_request.urlopen(req, timeout=request_timeout) as response:
+            # Cap the response even if the upstream sends an enormous page.
+            return response.read(512 * 1024).decode("utf-8", errors="replace")
 
-    content = None
-    last_error = None
-    
-    for attempt in range(max_retries):
-        _BROWSER_LOGGER.info("[JINA] Attempt %d/%d for %s", attempt + 1, max_retries, url)
+    for attempt in range(attempts):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
         try:
-            content = await loop.run_in_executor(None, _fetch)
-            if content and content.strip():
-                _BROWSER_LOGGER.info("[JINA] SUCCESS on attempt %d - received %d chars", attempt + 1, len(content))
-                break
-            _BROWSER_LOGGER.warning("[JINA] Empty content on attempt %d for %s", attempt + 1, url)
+            content = await asyncio.wait_for(
+                loop.run_in_executor(_JINA_EXECUTOR, _fetch, min(timeout, remaining)),
+                timeout=remaining,
+            )
+            if not _content_is_usable(content):
+                _BROWSER_LOGGER.warning("Jina returned empty/error/protection content for %s", url)
+                return None
+            _BROWSER_LOGGER.info("Jina read %d chars on attempt %d: %s", len(content), attempt + 1, url)
+            return _truncate_content(content, max_chars)
         except urllib_error.HTTPError as exc:
-            last_error = exc
-            _BROWSER_LOGGER.error("[JINA] HTTP Error %d on attempt %d for %s", exc.code, attempt + 1, url)
-            if exc.code == 429:  # Rate limited
-                wait_time = min(2 ** attempt, 10)
-                _BROWSER_LOGGER.warning("[JINA] Rate limited, waiting %ds", wait_time)
-                await asyncio.sleep(wait_time)
-            elif exc.code >= 500:  # Server error - retry
-                wait_time = min(2 ** attempt, 8)
-                _BROWSER_LOGGER.warning("[JINA] Server error, retrying in %ds", wait_time)
-                await asyncio.sleep(wait_time)
-            else:  # Client error (4xx except 429) - don't retry
-                _BROWSER_LOGGER.error("[JINA] Client error %d, not retrying", exc.code)
+            exc.close()
+            _BROWSER_LOGGER.warning("Jina HTTP %d on attempt %d: %s", exc.code, attempt + 1, url)
+            if exc.code != 429 and exc.code < 500:
                 return None
         except (urllib_error.URLError, TimeoutError) as exc:
-            last_error = exc
-            wait_time = min(2 ** attempt, 8)
-            _BROWSER_LOGGER.error("[JINA] Network/timeout error on attempt %d: %s", attempt + 1, exc)
-            await asyncio.sleep(wait_time)
-        except Exception as exc:
-            last_error = exc
-            _BROWSER_LOGGER.exception("[JINA] Unexpected error on attempt %d", attempt + 1)
-            await asyncio.sleep(1)
+            _BROWSER_LOGGER.warning("Jina network/timeout on attempt %d: %s (%s)", attempt + 1, url, type(exc).__name__)
+        except Exception:
+            _BROWSER_LOGGER.exception("Jina fetch failed: %s", url)
+            return None
+        if attempt + 1 < attempts:
+            delay = min(0.5 * (2 ** attempt), max(0.0, deadline - time.monotonic()))
+            if delay > 0:
+                await asyncio.sleep(delay)
+    return None
 
-    if not content or not content.strip():
-        _BROWSER_LOGGER.error("[JINA] FAILED after %d attempts for %s. Last error: %s", max_retries, url, last_error)
-        return None
 
-    # Truncate if needed
-    original_len = len(content)
+def _truncate_content(content: str, max_chars: int) -> str:
     if len(content) > max_chars:
-        content = content[:max_chars - 3].rstrip() + "..."
-        _BROWSER_LOGGER.info("[JINA] Truncated from %d to %d chars", original_len, len(content))
-
-    _BROWSER_LOGGER.info("[JINA] Final content length: %d chars", len(content))
+        return content[:max_chars - 3].rstrip() + "..."
     return content
+
+
+def _content_is_usable(content: str) -> bool:
+    """Do not feed an access-denied page or Reader error envelope to the model."""
+    text = (content or "").strip()
+    if not text:
+        return False
+    if text.lower().startswith(("<!doctype html", "<html")):
+        return False
+    if text.startswith("{"):
+        try:
+            payload = json.loads(text)
+        except ValueError:
+            payload = None
+        if isinstance(payload, dict):
+            status = payload.get("code", payload.get("status", 0))
+            try:
+                if int(status) >= 400:
+                    return False
+            except (ValueError, TypeError):
+                pass
+            if payload.get("error") and not payload.get("content"):
+                return False
+    if re.search(r"^Warning:.*(?:returned error|status code)\s*[45]\d\d", text, re.I | re.M):
+        return False
+    title = re.search(r"^Title:\s*(.+)$", text, re.I | re.M)
+    heading = title.group(1).strip() if title else text.splitlines()[0].strip()
+    if re.fullmatch(
+        r"(?:just a moment[.!…]*|access denied[.!]*|attention required[! ]*(?:\|.*)?|"
+        r"verify (?:you are|you're) human[.!]*|robot check|403 forbidden|"
+        r"checking your browser.*|privacy error|this site can.t be reached|"
+        r"(?:404\s*[-:–]?\s*)?(?:not found|page not found|не знайдено|сторінк[ау] не знайден[ао])[.!]*)",
+        heading, re.I,
+    ):
+        return False
+    body = text.split("Markdown Content:", 1)[-1]
+    body = body.split("\nLinks/Buttons:", 1)[0]
+    body = re.sub(r"^(?:Title:|URL Source:|Published Time:|Опубліковано:).*?$", "", body, flags=re.M)
+    if re.fullmatch(r"A\s+1[x×]1\s+image[^\n]*", body.strip(), re.I):
+        return False
+    return len(body.strip()) >= 20
 
 
 async def _fetch_via_playwright(
@@ -220,25 +247,12 @@ async def _fetch_via_playwright(
         _BROWSER_LOGGER.warning("Playwright not available for fallback")
         return None
 
-    user_agent_setting = os.getenv("VOICE_AGENT_BROWSER_USER_AGENT", "").strip()
-    user_agent_choices: Sequence[str]
-    if user_agent_setting:
-        separators = (",", "|", "\n")
-        normalized = user_agent_setting
-        for sep in separators:
-            normalized = normalized.replace(sep, "\n")
-        user_agent_choices = tuple(
-            ua.strip() for ua in normalized.splitlines() if ua.strip()
-        )
-        if not user_agent_choices:
-            user_agent_choices = _DEFAULT_USER_AGENTS
-    else:
-        user_agent_choices = _DEFAULT_USER_AGENTS
-    user_agent = random.choice(user_agent_choices)
+    # Keep the actual Chromium identity and a stable context between calls.
+    user_agent = os.getenv("VOICE_AGENT_BROWSER_USER_AGENT", "").strip() or None
 
     locale = os.getenv("VOICE_AGENT_BROWSER_LOCALE", "uk-UA").strip() or "uk-UA"
     timeout_ms_raw = os.getenv("VOICE_AGENT_BROWSER_TIMEOUT_MS", "").strip()
-    wait_default = os.getenv("VOICE_AGENT_BROWSER_WAIT_UNTIL", "networkidle").strip()
+    wait_default = os.getenv("VOICE_AGENT_BROWSER_WAIT_UNTIL", "domcontentloaded").strip()
     proxy_server = os.getenv("VOICE_AGENT_BROWSER_PROXY_SERVER", "").strip()
     proxy_username = os.getenv("VOICE_AGENT_BROWSER_PROXY_USERNAME", "").strip() or None
     proxy_password = os.getenv("VOICE_AGENT_BROWSER_PROXY_PASSWORD", "").strip() or None
@@ -248,14 +262,10 @@ async def _fetch_via_playwright(
     
     viewport_width_env = os.getenv("VOICE_AGENT_BROWSER_VIEWPORT_WIDTH", "").strip()
     viewport_height_env = os.getenv("VOICE_AGENT_BROWSER_VIEWPORT_HEIGHT", "").strip()
-    if viewport_width_env or viewport_height_env:
-        viewport_width = _resolve_int(viewport_width_env or None, fallback=1280, minimum=640, maximum=2560)
-        viewport_height = _resolve_int(viewport_height_env or None, fallback=720, minimum=480, maximum=1600)
-    else:
-        viewport_width, viewport_height = random.choice(_DEFAULT_VIEWPORTS)
+    viewport_width = _resolve_int(viewport_width_env or None, fallback=1280, minimum=640, maximum=2560)
+    viewport_height = _resolve_int(viewport_height_env or None, fallback=720, minimum=480, maximum=1600)
 
     chromium_args = [
-        "--disable-blink-features=AutomationControlled",
         "--disable-dev-shm-usage",
         "--no-sandbox",
         "--disable-gpu",
@@ -267,15 +277,15 @@ async def _fetch_via_playwright(
     allowed_wait_conditions = {"load", "domcontentloaded", "networkidle", "commit"}
     wait_default_normalized = (wait_default or "").lower()
     wait_condition = (
-        wait_default_normalized if wait_default_normalized in allowed_wait_conditions else "networkidle"
+        wait_default_normalized if wait_default_normalized in allowed_wait_conditions else "domcontentloaded"
     )
     extra_wait_ms = _resolve_extra_wait(wait)
 
-    idle_timeout_raw = os.getenv("VOICE_AGENT_BROWSER_IDLE_SECONDS", "60").strip()
+    idle_timeout_raw = os.getenv("VOICE_AGENT_BROWSER_IDLE_SECONDS", "20").strip()
     try:
-        idle_timeout = float(idle_timeout_raw) if idle_timeout_raw else 60.0
+        idle_timeout = float(idle_timeout_raw) if idle_timeout_raw else 20.0
     except ValueError:
-        idle_timeout = 60.0
+        idle_timeout = 20.0
     idle_timeout = max(0.0, min(idle_timeout, 3600.0))
 
     proxy_enabled = os.getenv("VOICE_AGENT_BROWSER_ENABLE_PROXY", "1").strip().lower() not in {
@@ -329,13 +339,10 @@ async def _fetch_via_playwright(
                     req = route.request
                     resource_type = req.resource_type
                     req_url = req.url.lower()
-                    if resource_type == "subframe":
-                        await route.abort()
-                        return
                     if resource_type in blocked_types:
                         await route.abort()
                         return
-                    if blocked_extensions and any(req_url.endswith(ext) for ext in blocked_extensions):
+                    if blocked_extensions and any(urlparse(req_url).path.endswith(ext) for ext in blocked_extensions):
                         await route.abort()
                         return
                     await route.continue_()
@@ -344,12 +351,23 @@ async def _fetch_via_playwright(
 
             await page.route("**/*", _route_handler)
 
-        await page.goto(url, wait_until=wait_condition or "networkidle", timeout=timeout_ms)
-        if extra_wait_ms > 0:
+        response = None
+        navigation_timed_out = False
+        try:
+            response = await page.goto(url, wait_until=wait_condition, timeout=timeout_ms)
+        except PlaywrightTimeout:
+            navigation_timed_out = True
+            _BROWSER_LOGGER.warning("Navigation timed out; checking already loaded content: %s", url)
+        if response is not None and response.status >= 400:
+            _BROWSER_LOGGER.warning("Playwright HTTP %d: %s", response.status, url)
+            return None
+        if navigation_timed_out and page.url == "about:blank":
+            return None
+        if extra_wait_ms > 0 and not navigation_timed_out:
             await page.wait_for_timeout(extra_wait_ms)
 
         # Extract content with links preserved
-        text_result = await _extract_markdown_content(page)
+        text_result = await asyncio.wait_for(_extract_markdown_content(page), timeout=3.0)
         
     except RuntimeError as exc:
         _BROWSER_LOGGER.error("Playwright runtime error for %s: %s", url, exc)
@@ -364,13 +382,9 @@ async def _fetch_via_playwright(
         if page is not None:
             await pool.release_page(page)
 
-    if not text_result:
+    if not _content_is_usable(text_result):
         return None
-
-    if len(text_result) > max_chars:
-        text_result = text_result[:max_chars - 3].rstrip() + "..."
-
-    return text_result
+    return _truncate_content(text_result, max_chars)
 
 
 async def _extract_markdown_content(page: Any) -> str:
@@ -378,7 +392,7 @@ async def _extract_markdown_content(page: Any) -> str:
 
     try:
         extracted = await page.evaluate(
-            """() => {
+            r"""() => {
                 const clean = (value) => (value || '').replace(/\s+/g, ' ').trim();
                 const meta = (selector) => {
                     const el = document.querySelector(selector);
@@ -551,7 +565,7 @@ def _resolve_extra_wait(wait: Any) -> int:
     extra_wait_env = os.getenv("VOICE_AGENT_BROWSER_EXTRA_WAIT_MS", "").strip()
     random_jitter_env = os.getenv("VOICE_AGENT_BROWSER_RANDOM_DELAY_RANGE", "").strip()
     
-    extra_wait_ms = 2000
+    extra_wait_ms = 500
     
     if extra_wait_env:
         try:
@@ -570,8 +584,6 @@ def _resolve_extra_wait(wait: Any) -> int:
                 extra_wait_ms += int(parts[0] * 1000)
         except ValueError:
             pass
-    elif not extra_wait_env:
-        extra_wait_ms = int(random.uniform(1.0, 3.5) * 1000)
     
     # Override with explicit wait parameter
     if isinstance(wait, (int, float)):
@@ -582,7 +594,7 @@ def _resolve_extra_wait(wait: Any) -> int:
         except ValueError:
             pass
     
-    return max(0, extra_wait_ms)
+    return max(0, min(3000, extra_wait_ms))
 
 
 async def _maybe_fetch_webshare_proxy() -> Optional[ProxyConfig]:
