@@ -4,3 +4,11 @@ __pycache__
 agent-refactor.md
 voice_agent/__pycache__
 *.pycache*
+
+# Private operational reports and local backups
+docs/browser-verification-*.md
+docs/local-sync-*.md
+docs/tools-postflight-review-*.md
+docs/tools-preflight-*.md
+docs/tools-verification-*.md
+*.bak-*
