@@ -5,6 +5,7 @@ from pathlib import Path
 from typing import Any, Optional
 
 from ..resources import read_instructions
+from ..access import resolve_grant_key
 from ..config import (
     AgentConfig,
     _resolve_voice_override,
@@ -37,6 +38,11 @@ class SessionArtifacts:
 
 def normalize_room_name(value: Any) -> str:
     return value.strip() if isinstance(value, str) else ""
+
+
+def resolve_session_model(requested_model: str) -> str:
+    """Allow the operator to recover all rooms from a broken provider model."""
+    return os.getenv("VOICE_AGENT_REALTIME_MODEL_OVERRIDE", "").strip() or requested_model
 
 
 def derive_session_settings(
@@ -74,7 +80,9 @@ def derive_session_settings(
     effective_instructions = (
         (instructions_override or base_config.instructions).strip() or base_config.instructions
     )
-    effective_model = (model_override or base_config.model).strip() or base_config.model
+    effective_model = resolve_session_model(
+        (model_override or base_config.model).strip() or base_config.model
+    )
     effective_voice = (
         (voice_override or base_config.voice).strip()
         or _resolve_voice_override(base_config.voice)
@@ -90,6 +98,14 @@ def derive_session_settings(
     gemini_api_key = default_api_key
     if not use_env_key:
         gemini_api_key = gemini_key_override or gemini_api_key
+    if "assistant_access_grant" in job_metadata:
+        # Recheck signature and revocation on the agent host, before opening Gemini.
+        gemini_api_key = resolve_grant_key(
+            job_metadata["assistant_access_grant"], room_name,
+            job_metadata.get("participantIdentity"),
+        )
+    elif room_name.startswith('assistant-') and not gemini_key_override:
+        raise PermissionError('Private assistant calls require an access grant or a personal API key')
 
     return SessionSettings(
         instructions=effective_instructions,
@@ -203,23 +219,29 @@ def build_agent_session(settings: SessionSettings) -> SessionArtifacts:
         agent_session_kwargs["video_sampler"] = video_sampler
 
     gemini_tools = _resolve_gemini_tools(enable_search=settings.enable_search)
+    runtime_model = resolve_session_model(settings.model)
     llm_kwargs: dict[str, Any] = {
-        "model": settings.model,
+        "model": runtime_model,
         "voice": settings.voice,
         "temperature": settings.temperature,
         "api_key": settings.gemini_api_key,
     }
     model_class = google.realtime.RealtimeModel
-    if settings.model == "gemini-3.8-live-extended-thinking":
+    thinking_level = None
+    if runtime_model in {"gemini-3.8-live-extended-thinking", "gemini-3.1-flash-live-preview"}:
         from google.genai import types
-        from .gemini_live import realtime_model_class
 
-        model_class = realtime_model_class()
-
+        thinking_level = "medium"
         llm_kwargs["thinking_config"] = types.ThinkingConfig(
-            thinking_level="medium"
+            thinking_level=thinking_level
         )
-        llm_kwargs["tool_behavior"] = types.Behavior.NON_BLOCKING
+        if runtime_model == "gemini-3.8-live-extended-thinking":
+            from .gemini_live import realtime_model_class
+
+            model_class = realtime_model_class()
+            llm_kwargs["tool_behavior"] = types.Behavior.NON_BLOCKING
+        else:
+            llm_kwargs["tool_behavior"] = types.Behavior.BLOCKING
     if gemini_tools:
         llm_kwargs["_gemini_tools"] = gemini_tools
         _GEMINI_LOGGER.info("Google Search tool enabled for Gemini Realtime session.")
@@ -234,13 +256,18 @@ def build_agent_session(settings: SessionSettings) -> SessionArtifacts:
         ),
         user_away_timeout=None,
         allow_interruptions=True,
-        discard_audio_if_uninterruptible=True,
+        discard_audio_if_uninterruptible=False,
         min_interruption_duration=max(0.05, interruption_duration),
         min_interruption_words=max(0, interruption_words),
         min_endpointing_delay=max(0.0, endpoint_delay),
         **agent_session_kwargs,
     )
 
+    from .diagnostics import attach_session_diagnostics
+
+    attach_session_diagnostics(
+        session, model=runtime_model, voice=settings.voice, thinking_level=thinking_level
+    )
     _log_video_sampler_settings(video_sampler)
     room_input_options = RoomInputOptions(
         video_enabled=True,

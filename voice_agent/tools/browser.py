@@ -144,7 +144,7 @@ async def _fetch_via_jina(url: str, max_chars: int) -> Optional[str]:
         "x-with-links-summary": "true",
         "x-retain-images": "none",
         "x-retain-media": "none",
-        "x-remove-selector": "nav, header, footer, aside, .ads, .advertisement",
+        "x-remove-selector": "footer, .ads, .advertisement",
     }
     if jina_api_key:
         headers["Authorization"] = f"Bearer {jina_api_key}"
@@ -238,6 +238,7 @@ async def _fetch_via_playwright(
     url: str,
     wait: Any,
     max_chars: int,
+    snapshot: Optional[dict] = None,
 ) -> Optional[str]:
     """Fetch page content using Playwright (fallback method)."""
 
@@ -325,15 +326,17 @@ async def _fetch_via_playwright(
         page.set_default_navigation_timeout(timeout_ms)
 
         block_resources_setting = os.getenv("VOICE_AGENT_BROWSER_BLOCK_RESOURCES", "1").strip().lower()
-        block_resources = block_resources_setting not in {"", "0", "false", "no"}
-        blocked_types = {"image", "media", "font"}
+        block_resources = snapshot is None and block_resources_setting not in {"", "0", "false", "no"}
+        blocked_types = {"media"} if snapshot is not None else {"image", "media", "font"}
         blocked_extensions = tuple(
             ext.strip().lower()
             for ext in os.getenv("VOICE_AGENT_BROWSER_BLOCK_EXT", ".ico,.png,.jpg,.jpeg,.gif,.svg,.webp,.mp4,.webm").split(",")
             if ext.strip()
         )
 
-        if block_resources:
+        if snapshot is not None:
+            blocked_extensions = ()
+        if block_resources or snapshot is not None:
             async def _route_handler(route):
                 try:
                     req = route.request
@@ -358,13 +361,29 @@ async def _fetch_via_playwright(
         except PlaywrightTimeout:
             navigation_timed_out = True
             _BROWSER_LOGGER.warning("Navigation timed out; checking already loaded content: %s", url)
-        if response is not None and response.status >= 400:
+        if response is not None and response.status >= 400 and snapshot is None:
             _BROWSER_LOGGER.warning("Playwright HTTP %d: %s", response.status, url)
             return None
         if navigation_timed_out and page.url == "about:blank":
             return None
         if extra_wait_ms > 0 and not navigation_timed_out:
             await page.wait_for_timeout(extra_wait_ms)
+
+        if snapshot is not None:
+            # A viewport is enough for visual inspection; never build a giant full-page image.
+            try:
+                await page.wait_for_load_state('networkidle', timeout=2000)
+            except PlaywrightTimeout:
+                pass
+            snapshot['image'] = await page.screenshot(type='png', full_page=False, animations='disabled', timeout=4000)
+            snapshot['url'] = page.url
+            snapshot['title'] = await page.title()
+            snapshot['elements'] = await page.evaluate(r'''() => Array.from(document.querySelectorAll('a[href],button,input,select,textarea,[role="button"]')).map(el => {
+                const r=el.getBoundingClientRect(), s=getComputedStyle(el);
+                return {tag:el.tagName.toLowerCase(),label:(el.innerText||el.getAttribute('aria-label')||el.getAttribute('placeholder')||el.name||'').trim().slice(0,160),
+                    href: /^https?:/.test(el.href||'') ? el.href.slice(0,512) : '',x:Math.round(r.x),y:Math.round(r.y),width:Math.round(r.width),height:Math.round(r.height),
+                    visible:r.width>0 && r.height>0 && r.bottom>0 && r.right>0 && r.top<innerHeight && r.left<innerWidth && s.visibility!=='hidden' && s.display!=='none'};
+                }).filter(el=>el.visible).slice(0,60)''')
 
         # Extract content with links preserved
         text_result = await asyncio.wait_for(_extract_markdown_content(page), timeout=3.0)
@@ -387,8 +406,26 @@ async def _fetch_via_playwright(
     return _truncate_content(text_result, max_chars)
 
 
+async def capture_web_page(url: str) -> dict:
+    parsed = urlparse(url)
+    if parsed.scheme not in {'http','https'} or not parsed.hostname or parsed.username or parsed.password:
+        raise ValueError('Потрібне звичайне посилання на сайт.')
+    await asyncio.wait_for(_BROWSE_LOCK.acquire(),timeout=15)
+    try:
+        snapshot = {}
+        text = await asyncio.wait_for(_fetch_via_playwright(url,0,12000,snapshot=snapshot),timeout=32)
+        if not snapshot.get('image'):
+            raise ValueError('Не вдалося отримати знімок сторінки.')
+        if len(snapshot['image'])>4*1024*1024:
+            raise ValueError('Знімок сторінки завеликий.')
+        snapshot['text'] = text or ''
+        return snapshot
+    finally:
+        _BROWSE_LOCK.release()
+
+
 async def _extract_markdown_content(page: Any) -> str:
-    """Extract clean article-like page content, preserving title/source and avoiding menus/ads/footer noise."""
+    """Extract page content with navigation and source metadata kept separately."""
 
     try:
         extracted = await page.evaluate(
@@ -417,6 +454,17 @@ async def _extract_markdown_content(page: Any) -> str:
                     meta('meta[itemprop="datePublished"]') ||
                     ''
                 );
+                const image = meta('meta[property="og:image"]') || meta('meta[name="twitter:image"]');
+                const price = meta('meta[property="product:price:amount"]') || meta('meta[itemprop="price"]');
+                const navigation = [];
+                const seenNavigation = new Set();
+                for (const a of document.querySelectorAll('nav a[href], [role="navigation"] a[href], header a[href], [class*="catalog"] a[href], [class*="menu"] a[href]')) {
+                    const label = clean(a.innerText || a.textContent || a.getAttribute('aria-label'));
+                    if (label && /^https?:/.test(a.href) && !seenNavigation.has(a.href)) {
+                        seenNavigation.add(a.href); navigation.push({text:label.slice(0,160), href:a.href});
+                    }
+                    if (navigation.length >= 30) break;
+                }
 
                 let jsonLdBodies = [];
                 for (const script of document.querySelectorAll('script[type="application/ld+json"]')) {
@@ -489,6 +537,9 @@ async def _extract_markdown_content(page: Any) -> str:
                     title,
                     description,
                     published,
+                    image,
+                    price,
+                    navigation,
                     body,
                     links: links.slice(0, 60),
                     source_selector: candidates.length ? candidates[0].selector : (jsonLdBodies.length ? 'json-ld' : 'body')
@@ -515,6 +566,16 @@ async def _extract_markdown_content(page: Any) -> str:
             parts.append(f"Опубліковано: {published}")
         if description:
             parts.append(description)
+        if extracted.get("image"):
+            parts.append(f"Зображення: {extracted['image']}")
+        if extracted.get("price"):
+            parts.append(f"Ціна: {extracted['price']}")
+        navigation = extracted.get("navigation") or []
+        if navigation:
+            parts.append("Меню й категорії сайту:\n" + "\n".join(
+                f"- [{row.get('text', '')}]({row.get('href', '')})"
+                for row in navigation[:30] if isinstance(row, dict)
+            ))
         if body:
             parts.append(body)
 

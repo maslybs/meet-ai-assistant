@@ -2,7 +2,7 @@ import asyncio
 import contextlib
 import logging
 import os
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
 _VIDEO_LOGGER = logging.getLogger("voice-agent.video")
 
@@ -45,12 +45,17 @@ class ParticipantGreeter:
         close_room_on_empty: bool,
         shutdown_delay: float,
         greeting_delay: float,
+        on_greeted: Optional[Callable[[], None]] = None,
+        participant_identity: Optional[str] = None,
     ) -> None:
         self._ctx = ctx
         self._session = session
         self._room_io = room_io
         self._broadcast_mode = broadcast_mode
         self._greeting_text = greeting_text
+        self._on_greeted = on_greeted
+        self._participant_identity = participant_identity
+        self._greeted_identities: set[str] = set()
         self._terminate_on_empty = terminate_on_empty
         self._close_room_on_empty = close_room_on_empty
         
@@ -120,6 +125,10 @@ class ParticipantGreeter:
         sid = getattr(participant, "sid", None)
         if identity is None or sid is None:
             return
+        if self._participant_identity is not None and identity != self._participant_identity:
+            return
+        if sid in self._inflight_initializations or sid in self._greeted_sids or identity in self._greeted_identities:
+            return
 
         local_identity = getattr(self._ctx.room.local_participant, "identity", None)
         attributes = getattr(participant, "attributes", {}) or {}
@@ -160,6 +169,7 @@ class ParticipantGreeter:
         if not self._broadcast_mode:
             self._room_io.set_participant(identity)
 
+        self._inflight_initializations.add(sid)
         asyncio.create_task(self._initialize_participant(identity, sid))
 
     async def _initialize_participant(self, identity: str, sid: str) -> None:
@@ -180,6 +190,7 @@ class ParticipantGreeter:
             pass
         
         if sid in self._greeted_sids:
+            self._inflight_initializations.discard(sid)
             return
 
         self._inflight_initializations.add(sid)
@@ -190,6 +201,7 @@ class ParticipantGreeter:
         greeted = await self._send_greeting(identity)
         if greeted:
             self._greeted_sids.add(sid)
+            self._greeted_identities.add(identity)
         self._inflight_initializations.discard(sid)
 
     async def _wait_for_media_ready(
@@ -227,6 +239,8 @@ class ParticipantGreeter:
             await asyncio.sleep(0.1)
 
     async def _send_greeting(self, identity: str) -> bool:
+        if self._participant_identity is not None and identity != self._participant_identity:
+            return False
         max_attempts = 3
         for attempt in range(1, max_attempts + 1):
             try:
@@ -242,6 +256,11 @@ class ParticipantGreeter:
                     user_input=f"Say exactly: {self._greeting_text}"
                 )
                 await handle.wait_for_playout()
+                if self._on_greeted is not None and not getattr(handle, 'interrupted', False):
+                    try:
+                        self._on_greeted()
+                    except Exception:
+                        _VIDEO_LOGGER.warning('Greeting played, but its delivery state could not be saved.')
                 return True
             except RealtimeError:
                 await asyncio.sleep(0.5)

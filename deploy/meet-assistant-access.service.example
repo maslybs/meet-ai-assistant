@@ -1,0 +1,19 @@
+[Unit]
+Description=Meet assistant access codes
+After=network.target
+
+[Service]
+Type=simple
+User=meet
+WorkingDirectory=/opt/meet-ai-assistant
+EnvironmentFile=/opt/meet-ai-assistant/.env
+Environment=ASSISTANT_ACCESS_CODES_FILE=/var/lib/meet-assistant/access-codes.json
+ExecStart=/opt/meet-ai-assistant/.venv/bin/python voice_agent/access.py serve --port 8789
+Restart=on-failure
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+
+[Install]
+WantedBy=multi-user.target

@@ -2,7 +2,9 @@ import asyncio
 import audioop
 import json
 import logging
+import math
 import os
+import re
 from dataclasses import dataclass, field
 from typing import Any, Optional
 
@@ -19,6 +21,22 @@ _MAX_VOLUME = float(os.getenv("VOICE_AGENT_RADIO_MAX_VOLUME", "10.0"))
 _DEFAULT_VOLUME = float(os.getenv("VOICE_AGENT_RADIO_DEFAULT_VOLUME", "1.0"))
 _PLAYBACK_MODE = os.getenv("VOICE_AGENT_RADIO_PLAYBACK_MODE", "client").strip().lower()
 _RADIO_TOPIC = os.getenv("VOICE_AGENT_RADIO_DATA_TOPIC", "radio-control")
+
+
+def playback_voice_action(transcript: str) -> Optional[str]:
+    """Only short, explicit playback requests; never scan arbitrary speech for keywords."""
+    if not isinstance(transcript, str) or len(transcript) > 160:
+        return None
+    text = " ".join(re.sub(r"[^\w\sʼ’'-]", " ", transcript.casefold()).split())
+    text = re.sub(r"^(?:будь ласка|please) | (?:будь ласка|please)$", "", text).strip()
+    target = r"(?:аудіо|музику|радіо|запис|пісню|відтворення|це|audio|music|playback)"
+    if re.fullmatch(rf"(?:стоп|зупини|зупиніть|зупинити|вимкни|вимкніть|виключи|stop)(?: {target})?(?: зараз)?", text):
+        return "stop"
+    if re.fullmatch(rf"(?:пауза|призупини|pause|постав(?:те)? на паузу)(?: {target})?", text):
+        return "pause"
+    if re.fullmatch(rf"(?:продовж|продовжи|продовжуй|віднови|resume)(?: {target})?|грай далі", text):
+        return "resume"
+    return None
 
 
 def _clamp_volume(value: float) -> float:
@@ -48,7 +66,7 @@ class RadioPlaybackController:
     VOICE_AGENT_RADIO_PLAYBACK_MODE=server.
     """
 
-    def __init__(self, room: Any, session: Any = None) -> None:
+    def __init__(self, room: Any, session: Any = None, participant_identity: Optional[str] = None) -> None:
         self._room = room
         self._session = session
         self._lock = asyncio.Lock()
@@ -58,6 +76,96 @@ class RadioPlaybackController:
         self._publication: Any = None
         self._volume = _clamp_volume(_DEFAULT_VOLUME)
         self._state = PlaybackState(volume=self._volume)
+        self._participant_identity = participant_identity
+        self._closed = False
+        self._native_transport = False
+        self._room_playback = None
+        self._voice_tasks: set[asyncio.Task] = set()
+        if callable(getattr(room, "on", None)):
+            room.on("data_received", self._on_client_status)
+        if callable(getattr(session, "on", None)):
+            session.on("user_input_transcribed")(self._on_user_transcript)
+            session.on("agent_state_changed")(self._on_agent_state)
+
+    def _on_agent_state(self, event: Any) -> None:
+        if self._room_playback:
+            self._room_playback.speaking = getattr(event, 'new_state', '') == 'speaking'
+
+    async def _publish_transport(self) -> None:
+        if self._closed:
+            return
+        values = self._room_playback.snapshot() if self._room_playback else dict(
+            transport='livekit', status=self._state.status, audio_url=self._state.audio_url)
+        await self._publish_client_command('radio.transport', **values)
+
+    async def _native_request(self, payload: dict) -> None:
+        action = payload.get('action')
+        if action in {'radio.pause', 'radio.resume', 'radio.stop'}:
+            await getattr(self, action.split('.')[1])()
+        elif action == 'radio.volume':
+            await self.set_volume(payload.get('volume', self._volume))
+        elif action == 'radio.rate':
+            await self.set_playback_rate(payload.get('rate', 1))
+        elif action == 'radio.seek.by':
+            await self.seek_relative(payload.get('seconds', 0))
+        elif action == 'radio.seek.to':
+            await self.seek_to_seconds(payload.get('seconds', 0))
+        elif action == 'radio.seek.percent':
+            await self.seek_to_percent(payload.get('percent', 0))
+        elif action == 'radio.status.request':
+            await self._publish_transport()
+
+    def _on_client_status(self, packet: Any) -> None:
+        if self._closed or not self._client_mode():
+            return
+        participant = getattr(packet, "participant", None)
+        identity = getattr(participant, "identity", None)
+        if not identity or self._participant_identity and identity != self._participant_identity:
+            return
+        data = getattr(packet, "data", b"")
+        if not isinstance(data, (bytes, bytearray, str)) or getattr(packet, "topic", "") != _RADIO_TOPIC or len(data) > 65536:
+            return
+        try:
+            payload = json.loads(data)
+            if (self._participant_identity and identity == self._participant_identity
+                    and payload.get('source') == 'native-radio-player'):
+                if payload.get('type') == 'radio.capabilities' and payload.get('transport') == 'livekit':
+                    if self._state.status in {'idle', 'stopped', 'ended'}:
+                        self._native_transport = True
+                    if self._native_transport:
+                        task = asyncio.create_task(self._publish_transport())
+                        self._voice_tasks.add(task); task.add_done_callback(self._voice_tasks.discard)
+                elif payload.get('type') == 'radio.request' and self._native_transport:
+                    task = asyncio.create_task(self._native_request(payload))
+                    self._voice_tasks.add(task); task.add_done_callback(self._voice_tasks.discard)
+                return
+            if (payload.get("source") != "browser-radio-player" or payload.get("type") != "radio.status"
+                    or self._native_transport or not self._state.audio_url or payload.get("audio_url") != self._state.audio_url):
+                return
+            status = payload.get("status")
+            if self._state.status in {"idle", "stopped"} and status not in {"stopped", "ended", "error"}:
+                return
+            if status in {"loading", "playing", "paused", "stopped", "ended", "error"}:
+                self._state.status = status
+        except (ValueError, TypeError, AttributeError):
+            return
+
+    def _on_user_transcript(self, event: Any) -> None:
+        if self._closed or not getattr(event, "is_final", False) or self._state.status not in {"starting", "loading", "playing", "paused"}:
+            return
+        action = playback_voice_action(getattr(event, "transcript", ""))
+        if action is None or action == "resume" and self._state.status != "paused":
+            return
+        task = asyncio.create_task(self._apply_voice_action(action), name="radio-voice-control")
+        self._voice_tasks.add(task)
+        task.add_done_callback(self._voice_tasks.discard)
+
+    async def _apply_voice_action(self, action: str) -> None:
+        try:
+            await getattr(self, action)()
+            _LOGGER.info("Direct playback voice action=%s", action)
+        except Exception:
+            _LOGGER.warning("Direct playback voice action failed action=%s", action)
 
     @property
     def state(self) -> PlaybackState:
@@ -81,7 +189,9 @@ class RadioPlaybackController:
         safe_rate = max(0.25, min(3.0, raw))
         async with self._lock:
             self._state.playback_rate = safe_rate
-            if self._client_mode():
+            if self._room_playback:
+                await self._room_playback.seek(self._room_playback.position)
+            elif self._client_mode():
                 await self._publish_client_command("radio.rate", playback_rate=safe_rate, rate=safe_rate)
             return json.dumps({"action": "radio.rate", "playback_rate": safe_rate, "message": f"Швидкість відтворення: {safe_rate:g}x"}, ensure_ascii=False)
 
@@ -91,7 +201,9 @@ class RadioPlaybackController:
         except Exception:
             return "Не зрозуміла, на скільки перемотати. Скажи, наприклад: вперед на 30 секунд або назад на 2 хвилини."
         async with self._lock:
-            if self._client_mode():
+            if self._room_playback:
+                await self._room_playback.seek(self._room_playback.position + value)
+            elif self._client_mode():
                 await self._publish_client_command("radio.seek.by", seconds=value)
             return json.dumps({"action": "radio.seek.by", "seconds": value, "message": f"Перемотую на {value:g} секунд."}, ensure_ascii=False)
 
@@ -101,7 +213,9 @@ class RadioPlaybackController:
         except Exception:
             return "Не зрозуміла позицію для перемотки."
         async with self._lock:
-            if self._client_mode():
+            if self._room_playback:
+                await self._room_playback.seek(max(0, value))
+            elif self._client_mode():
                 await self._publish_client_command("radio.seek.to", seconds=max(0, value))
             return json.dumps({"action": "radio.seek.to", "seconds": max(0, value), "message": f"Переходжу на {max(0, value):g} секунд від початку."}, ensure_ascii=False)
 
@@ -114,7 +228,11 @@ class RadioPlaybackController:
             value = value / 100.0
         value = max(0.0, min(1.0, value))
         async with self._lock:
-            if self._client_mode():
+            if self._room_playback:
+                if not self._room_playback.duration:
+                    return 'Тривалість цього запису поки невідома. Спробуй перемотування в секундах.'
+                await self._room_playback.seek(self._room_playback.duration * value)
+            elif self._client_mode():
                 await self._publish_client_command("radio.seek.percent", percent=value)
             return json.dumps({"action": "radio.seek.percent", "percent": value, "message": f"Переходжу на {round(value * 100)}% запису."}, ensure_ascii=False)
 
@@ -130,13 +248,16 @@ class RadioPlaybackController:
             reliable=True,
             topic=_RADIO_TOPIC,
         )
-        _LOGGER.info("Published client radio command: %s", command)
+        if command != 'radio.transport':
+            _LOGGER.info("Published client radio command: %s", command)
 
     def _client_mode(self) -> bool:
         return _PLAYBACK_MODE in {"client", "browser", "frontend"}
 
     async def _broadcast_volume_locked(self) -> None:
-        if self._client_mode():
+        if self._native_transport:
+            await self._publish_transport()
+        elif self._client_mode():
             await self._publish_client_command(
                 "radio.volume",
                 volume=self._volume,
@@ -151,7 +272,9 @@ class RadioPlaybackController:
             raw = float(str(volume).replace("%", "").strip())
         except Exception:
             return "Не зрозуміла рівень гучності. Скажи, наприклад: 50%, 100%, 200%, голосніше або тихіше."
-        if raw > _MAX_VOLUME:
+        if not math.isfinite(raw):
+            return "Укажи числову гучність, наприклад 50%."
+        if str(volume).strip().endswith("%") or raw > _MAX_VOLUME:
             raw = raw / 100.0
         async with self._lock:
             previous = self._volume
@@ -174,7 +297,9 @@ class RadioPlaybackController:
             raw_delta = float(str(delta).replace("%", "").strip())
         except Exception:
             return "Не зрозуміла зміну гучності. Скажи: голосніше, тихіше, +50% або -50%."
-        if abs(raw_delta) > 1:
+        if not math.isfinite(raw_delta):
+            return "Укажи числову зміну гучності, наприклад +10%."
+        if str(delta).strip().endswith("%") or abs(raw_delta) > 1:
             raw_delta = raw_delta / 100.0
         async with self._lock:
             previous = self._volume
@@ -231,6 +356,13 @@ class RadioPlaybackController:
                 playback_rate=self._state.playback_rate,
             )
 
+            if self._native_transport:
+                from .room_playback import RoomAudioPlayback
+                self._room_playback = RoomAudioPlayback(self._room, self._state, self._publish_transport)
+                await self._room_playback.start()
+                return json.dumps({'action': 'radio.playing_in_call', 'title': self._state.title,
+                    'message': 'Запис відтворюється окремою звуковою доріжкою дзвінка. Мікрофон користувача залишається активним. Продовжуй слухати й відповідати на всі його звернення.'}, ensure_ascii=False)
+
             if self._client_mode():
                 self._state.status = "playing"
                 await self._publish_client_command(
@@ -250,7 +382,7 @@ class RadioPlaybackController:
                         "audio_url": audio_url,
                         "page_url": page_url or "",
                         "volume_percent": self.volume_percent(),
-                        "message": "Аудіо запущено у браузерному плеєрі. Не озвучуй зміст поверх нього.",
+                        "message": "Аудіо запущено у плеєрі. Продовжуй слухати користувача. Короткі команди стоп, пауза, продовжити та керування гучністю виконуй відразу. Не переказуй запис і не говори сама від себе поверх нього.",
                     },
                     ensure_ascii=False,
                 )
@@ -272,29 +404,49 @@ class RadioPlaybackController:
         async with self._lock:
             was_playing = self._state.status in {"starting", "playing", "paused"}
             await self._stop_locked(reason="user_stop")
-            if self._client_mode():
+            if self._native_transport:
+                await self._publish_transport()
+            elif self._client_mode():
                 await self._publish_client_command("radio.stop")
             return "Зупинила відтворення." if was_playing else "Зараз нічого не відтворюється."
 
     async def pause(self) -> str:
         async with self._lock:
             self._state.status = "paused"
-            if self._client_mode():
+            if self._room_playback:
+                await self._room_playback.pause()
+            elif self._client_mode():
                 await self._publish_client_command("radio.pause")
             return "Поставила на паузу."
 
     async def resume(self) -> str:
         async with self._lock:
-            self._state.status = "playing"
-            if self._client_mode():
+            if self._room_playback:
+                await self._room_playback.resume()
+            elif self._client_mode():
+                self._state.status = "playing"
                 await self._publish_client_command("radio.resume")
             return "Продовжую відтворення."
 
     async def aclose(self) -> None:
+        self._closed = True
+        if callable(getattr(self._room, "off", None)):
+            self._room.off("data_received", self._on_client_status)
+        if callable(getattr(self._session, "off", None)):
+            self._session.off("user_input_transcribed", self._on_user_transcript)
+            self._session.off("agent_state_changed", self._on_agent_state)
+        tasks = list(self._voice_tasks)
+        for task in tasks:
+            task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
         async with self._lock:
             await self._stop_locked(reason="close")
 
     async def _stop_locked(self, *, reason: str) -> None:
+        if self._room_playback:
+            await self._room_playback.close()
+            self._room_playback = None
         task = self._task
         self._task = None
         if task and not task.done():
@@ -325,7 +477,7 @@ class RadioPlaybackController:
                 _LOGGER.warning("Radio playback task failed while stopping: %s", exc)
 
         await self._unpublish_track()
-        if self._state.status in {"starting", "playing", "paused"}:
+        if self._state.status in {"starting", "loading", "playing", "paused", "ended", "error"}:
             self._state.status = "stopped"
             self._state.error = reason
 

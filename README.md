@@ -1,9 +1,13 @@
 # Gemini LiveKit Voice & Video Agent
 
+Доступ із Meet за кодом власника або власним ключем: [налаштування й керування кодами](docs/assistant-access.md). На чинному сервері доступ уже ввімкнено; керування: [assistant-access-live.md](docs/assistant-access-live.md).
+
+У Meet 1.1.9 особиста пам’ять прив’язана до підписаного сервером профілю. Кожний виклик має окрему кімнату; код доступу й ключ ШІ не об’єднують пам’ять користувачів. Спарені пристрої мають спільну пам’ять профілю. Збереження, джерела, видалення й перевірки ізоляції: [керування пам’яттю](../meet-app/docs/user-memory-call-signals/server-guide.md).
+
 This project deploys a LiveKit worker that runs a Gemini Realtime multi‑modal agent.  
 It listens for room jobs, subscribes to the participant’s audio/video feeds, and replies in real time with speech synthesized responses.
 
-The agent automatically joins whenever a participant connects, stays resident when the room empties, and immediately resumes when the user returns. Video frames are always consumed when available, while the user can still ask the agent to pause or resume video processing.
+Для особистого дзвінка Meet запрошує окремого агента в нову кімнату. Після завершення розмови кімната закривається, а особиста пам’ять лишається на сервері для наступного дзвінка підтвердженого профілю. Відео камери або показаного екрана надходить під час розмови.
 
 ---
 
@@ -60,7 +64,7 @@ For development or production deployments using `start`, `dev`, or LiveKit Cloud
 - **Adaptive frame rate**: video sampling employs `VoiceActivityVideoSampler`. Tune the cadence via:
   - `VOICE_AGENT_VIDEO_FPS_SPEAKING` (default `1.0` fps)
   - `VOICE_AGENT_VIDEO_FPS_SILENT` (default `0.3` fps)
-- **Automatic greeting**: whenever a participant joins, Hanna immediately introduces herself and offers assistance without mentioning personal limitations.
+- **Personal greeting**: the first conversation has a short, truthful introduction and asks how to address the user. Later calls use the name learned from this verified user's own speech, with varying short greetings and no repeated introduction. Paired devices share the preference; other profiles and guest rooms do not. Resume after pause is not a new introduction. See `docs/personal-greeting/review.md` for checks and limits.
 
 Because video encoding uses Pillow, failure to install `livekit-agents[images]` (or at least `Pillow>=10`) will trigger runtime errors.
 
@@ -80,6 +84,7 @@ Because video encoding uses Pillow, failure to install `livekit-agents[images]` 
 - `VOICE_AGENT_INSTRUCTIONS` – customise the system prompt (language, tone, persona).
 - By default the assistant introduces herself as **Hanna**, a polite Ukrainian-speaking helper who offers practical guidance. She never mentions physical abilities unprompted but will answer health-related questions delicately if the user explicitly asks.
 - `GEMINI_MODEL`, `GEMINI_TTS_VOICE`, `GEMINI_TEMPERATURE` – override model, voice, and creativity.
+- `VOICE_AGENT_REALTIME_MODEL_OVERRIDE` — задає модель для всіх розмов, навіть якщо клієнт передає іншу. Порожнє значення повертає звичайний вибір моделі. `gemini-3.1-flash-live-preview` працює з середнім рівнем міркувань і послідовними викликами інструментів; голос задається окремо.
 - `GEMINI_ENABLE_SEARCH` – enable the experimental Gemini Google Search tool. Supported overrides: job metadata can pass `enable_search: true` to toggle it per room/session.
 - `browse_web_page` – тул для завантаження веб-сторінок. Повертає Markdown з посиланнями, що дозволяє користувачу переходити по них у наступних запитах.
   - **Jina Reader (основний метод)** – безкоштовний API (1000 запитів/день), обходить більшість блокувань. Налаштування:
@@ -113,3 +118,15 @@ Refer to the official documentation for advanced deployment options:
 5. Populate `.env` with LiveKit/Gemini credentials, prompt overrides (if any), and optional video settings
 6. Launch the worker → `python main.py`
 7. Join the target room from the client; the agent should greet you immediately, consuming audio and video in real time
+
+## Картки, знімки сайтів і вибіркова пам’ять
+
+Помічниця Ганна говорить про себе в жіночому роді. Додаткові дані товару чи статті можна тихо показати на фоні розмови: зображення на весь екран, назва, опис і джерело. Голосове пояснення залишається самодостатнім; оголошувати показ не потрібно. `inspect_web_page` відкриває сторінку у Chromium та аналізує її знімок, меню й видимі елементи. Для знімків використовується ключ поточного користувача; модель задається через `VOICE_AGENT_VISION_MODEL` (за замовчуванням `gemini-3.1-flash-lite-preview`). Браузер обслуговує одну сторінку за раз, а знімок охоплює лише видиму область.
+
+`list_live_radio_stations` і `play_live_radio` використовують готовий каталог прямих ефірів Хіт FM, Radio Relax, KISS FM і Radio ROKS з офіційних плеєрів. Каталог `data/live_radio.json` відокремлений від записаних передач RSS. `find_audio_source` перевіряє інші прямі потоки, сторінки радіостанцій і списки M3U/PLS; знайдений потік передається у `play_audio_url`. Прохання завершити зустріч викликає `end_meeting`: зупиняється аудіо, відтворюється коротке прощання голосом Leda, і помічник виходить із розмови.
+
+Для видалення частини особистої пам’яті помічник спочатку викликає `search_personal_memory`, потім передає вибрані факти й точні фрагменти історії у `forget_memory_parts`. Інші факти й профілі залишаються без змін. Повне очищення потребує окремого прямого прохання. Видалення стосується постійної пам’яті; тимчасовий контекст поточної розмови зберігається до її завершення.
+
+Коротка історія має межу 160 000 символів на профіль, контекст недавніх повідомлень — 12 000. Важливі факти зберігаються окремо й не видаляються через давність або старий ліміт у 200 записів. Повтори об’єднуються; пошук дістає й давні факти. Межа фактів — 1 000 000 символів на профіль: при її досягненні помічник повідомляє про незбережений новий факт замість тихого видалення попередніх.
+
+Під час довгих викликів інструментів сервер надсилає стан роботи в `assistant-activity`. Застосунок після короткої затримки відтворює тихий місцевий сигнал; він припиняється під час мовлення, завершення дії, паузи або розриву зв’язку. Обмежений час дії сигналу захищає від нескінченного повторення після втрати повідомлення.

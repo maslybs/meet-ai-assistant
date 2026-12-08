@@ -164,7 +164,7 @@ def _apply_env_cli_defaults() -> None:
                     )
 
         print(
-            f"[voice-agent] VOICE_AGENT_ROOM detected. Defaulting to `python main.py {' '.join(cli_args)}`.",
+            "[voice-agent] VOICE_AGENT_ROOM detected. Starting `python main.py connect` with environment credentials.",
             file=sys.stderr,
         )
         sys.argv.extend(cli_args)
@@ -192,7 +192,7 @@ def _apply_env_cli_defaults() -> None:
             file=sys.stderr,
         )
     print(
-        f"[voice-agent] Defaulting to `python main.py {' '.join(cli_args)}`.",
+        "[voice-agent] Starting `python main.py dev` with environment credentials.",
         file=sys.stderr,
     )
     sys.argv.extend(cli_args)

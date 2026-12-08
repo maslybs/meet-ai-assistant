@@ -8,7 +8,7 @@ import threading
 import types
 import unittest
 from datetime import datetime, timezone
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
 ROOT = Path(__file__).resolve().parents[1]
 for name, path in [("_tool_tests", ROOT / "voice_agent"),
@@ -217,7 +217,7 @@ class AgentToolsTests(unittest.IsolatedAsyncioTestCase):
     async def test_all_descriptions_and_schemas_reach_google(self):
         config = create_tools_config(self.context, tool_behavior=genai_types.Behavior.NON_BLOCKING)
         declarations = [d for tool in config for d in tool.function_declarations]
-        self.assertEqual(len(declarations), 34)
+        self.assertEqual(len(declarations), 47)
         for declaration in declarations:
             self.assertTrue(declaration.description, declaration.name)
             for name, schema in (declaration.parameters.properties or {}).items() if declaration.parameters else []:
@@ -225,6 +225,39 @@ class AgentToolsTests(unittest.IsolatedAsyncioTestCase):
                 self.assertFalse(schema.any_of, (declaration.name, name))
         rss_tool = next(d for d in declarations if d.name == "fetch_rss_news")
         self.assertIn("24", rss_tool.description)
+
+    async def test_search_activity_is_finished_on_timeout_and_cancellation(self):
+        activity = types.SimpleNamespace(begin=AsyncMock(), end=AsyncMock())
+        self.agent._tool_activity = activity
+        async def blocked(*args, **kwargs):
+            await asyncio.sleep(10)
+        with patch.object(self.module, "_TOOL_DEADLINE_SECONDS", 0.02), patch.object(self.module.search, "google_search_api", side_effect=blocked):
+            await self.call("google_search_api", {"query":"погода"})
+        activity.begin.assert_awaited_once(); activity.end.assert_awaited_once()
+        with patch.object(self.module.search, "google_search_api", AsyncMock(side_effect=asyncio.CancelledError)):
+            with self.assertRaises(asyncio.CancelledError):
+                await self.call("google_search_api", {"query":"погода"})
+        self.assertEqual(activity.end.await_count,2)
+
+    async def test_known_live_station_plays_without_search_and_keeps_source(self):
+        self.agent._radio_playback = types.SimpleNamespace(play=AsyncMock(return_value="Грає"))
+        with patch.object(self.module.search, "google_search_api", AsyncMock()) as search:
+            result = await self.call("play_live_radio", {"station":"Хіт ФМ"})
+        self.assertFalse(result.fnc_call_out.is_error);search.assert_not_called()
+        self.assertEqual(self.agent._radio_playback.play.call_args.kwargs["audio_url"],"https://tavr.tvstitch.com/HitFM")
+        self.assertEqual(self.agent._radio_playback.play.call_args.kwargs["page_url"],"https://play.tavr.media/hitfm/")
+        self.assertIn("Ти — Ганна", self.agent.instructions)
+        self.assertIn("жіночому роді", self.agent.instructions)
+
+    async def test_name_tool_is_available_and_delegates_to_verified_personal_memory(self):
+        result = await self.call('remember_user_name', {'name': 'Богдан'})
+        self.assertFalse(result.fnc_call_out.is_error)
+        self.assertIn('не зберігається', result.fnc_call_out.output)
+        self.agent._personal_memory = types.SimpleNamespace(remember_name=Mock(return_value='Ім’я збережено.'))
+        result = await self.call('remember_user_name', {'name': 'Богдан'})
+        self.agent._personal_memory.remember_name.assert_called_once_with('Богдан')
+        self.assertIn('Ім’я збережено', result.fnc_call_out.output)
+        self.assertIn('Не пропонуй і не обіцяй їх', self.agent.instructions)
 
     async def test_valid_parameters_are_forwarded(self):
         with patch.object(self.module.search, "google_search_api", AsyncMock(return_value="результат")) as search:

@@ -1,0 +1,30 @@
+[
+  {
+    "id": "hitfm", "title": "Хіт FM",
+    "description": "Музичні хіти, прямий ефір.",
+    "aliases": ["Хіт ФМ", "Хіт Еф Ем", "Hit FM", "Хіт"],
+    "audio_url": "https://tavr.tvstitch.com/HitFM",
+    "page_url": "https://play.tavr.media/hitfm/", "verified_on": "2026-10-29"
+  },
+  {
+    "id": "relax", "title": "Radio Relax",
+    "description": "Спокійна музика, прямий ефір.",
+    "aliases": ["Радіо Релакс", "Релакс", "Relax FM"],
+    "audio_url": "https://tavr.tvstitch.com/RadioRelax",
+    "page_url": "https://play.tavr.media/radiorelax/", "verified_on": "2026-10-29"
+  },
+  {
+    "id": "kissfm", "title": "KISS FM",
+    "description": "Танцювальна та електронна музика, прямий ефір.",
+    "aliases": ["Кіс ФМ", "Кісс ФМ", "Кіс Еф Ем", "Радіо Кіс"],
+    "audio_url": "https://tavr.tvstitch.com/KissFM",
+    "page_url": "https://play.tavr.media/kissfm/", "verified_on": "2026-10-29"
+  },
+  {
+    "id": "roks", "title": "Radio ROKS",
+    "description": "Рок-музика, прямий ефір.",
+    "aliases": ["Радіо Рокс", "Рокс", "Рок ФМ", "Roks FM"],
+    "audio_url": "https://online.radioroks.ua/RadioROKS",
+    "page_url": "https://play.tavr.media/radioroks/", "verified_on": "2026-10-29"
+  }
+]

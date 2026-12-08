@@ -11,18 +11,10 @@ _EXECUTOR = ThreadPoolExecutor(max_workers=_WORKERS, thread_name_prefix="voice-t
 _SLOTS = WeakKeyDictionary()
 
 
-async def fetch_bytes(url, *, headers=None, timeout=15):
+async def run_blocking_request(download, *, timeout=15):
     loop = asyncio.get_running_loop()
     slots = _SLOTS.setdefault(loop, asyncio.Semaphore(_WORKERS))
     await asyncio.wait_for(slots.acquire(), timeout=5)
-
-    def download():
-        req = request.Request(url, headers=headers or {})
-        with request.urlopen(req, timeout=timeout) as response:
-            data = response.read(_MAX_BYTES + 1)
-            if len(data) > _MAX_BYTES:
-                raise ValueError("Відповідь джерела перевищує допустимий розмір.")
-            return data
 
     try:
         future = asyncio.wrap_future(_EXECUTOR.submit(download), loop=loop)
@@ -39,6 +31,17 @@ async def fetch_bytes(url, *, headers=None, timeout=15):
     future.add_done_callback(finished)
     # Hold the slot until the actual worker exits, including after cancellation.
     return await asyncio.wait_for(asyncio.shield(future), timeout=timeout + 2)
+
+
+async def fetch_bytes(url, *, headers=None, timeout=15):
+    def download():
+        req = request.Request(url, headers=headers or {})
+        with request.urlopen(req, timeout=timeout) as response:
+            data = response.read(_MAX_BYTES + 1)
+            if len(data) > _MAX_BYTES:
+                raise ValueError("Відповідь джерела перевищує допустимий розмір.")
+            return data
+    return await run_blocking_request(download, timeout=timeout)
 
 
 async def fetch_json(url, *, headers=None, timeout=15):
